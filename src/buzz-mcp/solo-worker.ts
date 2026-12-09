@@ -7,7 +7,7 @@
 // report what it said.
 import { channelVisibility } from "../features/relay/channel-details-protocol";
 import type { RelayEvent } from "../features/relay/events";
-import type { BuzzClient, BuzzEvent } from "./client";
+import type { BuzzClient, BuzzEvent, Filter } from "./client";
 import { type BuzzToolName, TOOL_TITLES } from "./tool-titles";
 import {
   ACK_HORIZON,
@@ -36,8 +36,8 @@ const WAIT_MS = 20_000;
 const POLL_MS = 1_000;
 /** Memberships read while finding the agent's control channel. */
 const SCAN_MAX = 500;
-/** Candidate channels whose privacy and grant are read at once. */
-const READS_AT_ONCE = 8;
+/** Maximum filters per desktop relay read. */
+const FILTERS_PER_READ = 8;
 /** Phases after which the owner's Buzz will say more. */
 const INTERIM: readonly Phase[] = ["accepted", "preparing", "stop_pending"];
 
@@ -495,51 +495,58 @@ async function connections(client: BuzzClient, clock: Clock) {
       return true;
     },
   );
-  // A few channels at a time, so many of them still fit in the deadline.
   const candidates = [...streams];
-  const found: (GrantAck | undefined)[] = [];
-  const check = async (index: number) => {
-    const [stream, owner] = candidates[index] as [string, string];
-    if (!(await isPrivate(query, relayAuthor, stream))) return;
-    const events = await query({
-      kinds: [9],
-      "#h": [stream],
-      authors: [owner],
-      limit: ACK_HORIZON,
-      consistency: "strong",
-    });
-    // The highest revision is the owner's latest word on the grant; records
-    // from the same second come back in no useful order.
-    let ack: GrantAck | undefined;
+  const found = new Map<string, GrantAck>();
+  for (let offset = 0; offset < candidates.length; offset += FILTERS_PER_READ) {
+    const batch = candidates.slice(offset, offset + FILTERS_PER_READ);
+    const metadata = await query(
+      ...batch.map(([stream]) => privacyFilter(relayAuthor, stream)),
+    );
+    const privateStreams = new Set(
+      metadata
+        .filter((event) => privateMetadata(event, relayAuthor))
+        .map((event) => event.tags.find((tag) => tag[0] === "d")?.[1]),
+    );
+    const owners = new Map(
+      batch.filter(([stream]) => privateStreams.has(stream)),
+    );
+    if (!owners.size) continue;
+    const events = await query(
+      ...Array.from(owners, ([stream, owner]) => ({
+        kinds: [9],
+        "#h": [stream],
+        authors: [owner],
+        limit: ACK_HORIZON,
+        consistency: "strong",
+      })),
+    );
     for (const event of events) {
-      const record = readRecord(event, "grant_ack");
+      const ack = readRecord(event, "grant_ack");
+      const previous = ack && found.get(ack.stream);
       if (
-        record?.controller === client.pubkey &&
-        (!ack || record.grant.revision > ack.grant.revision)
+        ack?.controller === client.pubkey &&
+        owners.get(ack.stream) === event.pubkey &&
+        (!previous || ack.grant.revision > previous.grant.revision)
       )
-        ack = record;
+        found.set(ack.stream, ack);
     }
-    found[index] = ack;
-  };
-  let next = 0;
-  await Promise.all(
-    Array.from({ length: READS_AT_ONCE }, async () => {
-      while (next < candidates.length) await check(next++);
-    }),
-  );
+  }
   return {
-    connections: found.filter((ack) => ack !== undefined),
+    connections: candidates.flatMap(([stream]) => {
+      const ack = found.get(stream);
+      return ack ? [ack] : [];
+    }),
     complete,
   };
 }
 
-type Query = (filter: Record<string, unknown>) => Promise<readonly BuzzEvent[]>;
+type Query = (...filters: readonly Filter[]) => Promise<readonly BuzzEvent[]>;
 
 /** `client.query` under one shared wait, failing once it has passed. */
 function bounded(client: BuzzClient, clock: Clock): Query {
   const deadline = clock.now() + WAIT_MS / 1000;
-  return async (filter) => {
-    const events = await by(deadline, clock, client.query([filter]));
+  return async (...filters) => {
+    const events = await by(deadline, clock, client.query(filters));
     if (events === LATE)
       throw new Error(
         "Checking the owner's grant took too long, so nothing was sent. Try again.",
@@ -557,17 +564,17 @@ function partner(roster: BuzzEvent, agent: string) {
   return members.size === 2 && members.has(agent) ? other : undefined;
 }
 
-/** Whether the relay marks `stream` private. Requests, retries included, are
- * posted before the owner can refuse them, so only a private channel may
- * carry them: read from the relay's writer, which a replica may lag. */
-async function isPrivate(query: Query, relayAuthor: string, stream: string) {
-  const [metadata] = await query({
+function privacyFilter(relayAuthor: string, stream: string): Filter {
+  return {
     kinds: [39000],
     "#d": [stream],
     authors: [relayAuthor],
     limit: 1,
     consistency: "strong",
-  });
+  };
+}
+
+function privateMetadata(metadata: BuzzEvent | undefined, relayAuthor: string) {
   return (
     metadata?.pubkey === relayAuthor &&
     channelVisibility(metadata as RelayEvent) === "private"
@@ -593,7 +600,10 @@ async function requirePrivate(
   if (
     roster?.pubkey !== relayAuthor ||
     partner(roster, client.pubkey) !== owner ||
-    !(await isPrivate(query, relayAuthor, stream))
+    !privateMetadata(
+      (await query(privacyFilter(relayAuthor, stream)))[0],
+      relayAuthor,
+    )
   )
     throw new Error(
       "The channel is no longer private to you and the owner, so the request was not sent.",

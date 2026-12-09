@@ -132,35 +132,38 @@ function community(
     ...(options.recorded === null ? {} : { owner: options.recorded ?? H }),
     relayAuthor: getPublicKey(RELAY),
     async query(filters: readonly Filter[]) {
-      const [filter = {}] = filters as Record<string, unknown>[];
-      const has = (
-        name: string,
-        values: (event: BuzzEvent) => readonly unknown[],
-      ) => {
-        const wanted = filter[name] as unknown[] | undefined;
-        return (event: BuzzEvent) =>
-          !wanted || values(event).some((value) => wanted.includes(value));
-      };
-      const tagged = (letter: string) => (event: BuzzEvent) =>
-        event.tags.filter((tag) => tag[0] === letter).map((tag) => tag[1]);
-      const checks = [
-        has("kinds", (event) => [event.kind]),
-        has("authors", (event) => [event.pubkey]),
-        ...["h", "e", "p", "d"].map((letter) =>
-          has(`#${letter}`, tagged(letter)),
-        ),
-      ];
-      const until = filter.until as number | undefined;
-      return events
-        .filter((event) => checks.every((check) => check(event)))
-        .sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? -1 : 1))
-        .filter(
-          (event) =>
-            until === undefined ||
-            event.created_at < until ||
-            (event.created_at === until && event.id > String(filter.before_id)),
-        )
-        .slice(0, filter.limit as number);
+      const results = filters.flatMap((filter) => {
+        const has = (
+          name: string,
+          values: (event: BuzzEvent) => readonly unknown[],
+        ) => {
+          const wanted = filter[name] as unknown[] | undefined;
+          return (event: BuzzEvent) =>
+            !wanted || values(event).some((value) => wanted.includes(value));
+        };
+        const tagged = (letter: string) => (event: BuzzEvent) =>
+          event.tags.filter((tag) => tag[0] === letter).map((tag) => tag[1]);
+        const checks = [
+          has("kinds", (event) => [event.kind]),
+          has("authors", (event) => [event.pubkey]),
+          ...["h", "e", "p", "d"].map((letter) =>
+            has(`#${letter}`, tagged(letter)),
+          ),
+        ];
+        const until = filter.until as number | undefined;
+        return events
+          .filter((event) => checks.every((check) => check(event)))
+          .sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? -1 : 1))
+          .filter(
+            (event) =>
+              until === undefined ||
+              event.created_at < until ||
+              (event.created_at === until &&
+                event.id > String(filter.before_id)),
+          )
+          .slice(0, filter.limit as number);
+      });
+      return [...new Map(results.map((event) => [event.id, event])).values()];
     },
     async publish(template: Template) {
       const event = sign(AGENT, template);
@@ -380,8 +383,28 @@ describe("solo_worker_connections", () => {
     },
   );
 
-  it("reads a few candidate channels at a time", async () => {
-    const harness = community();
+  it("lists existing workers within the relay read quota in a community with many private channels", async () => {
+    const harness = community((intent) =>
+      intent.action === "list"
+        ? [
+            {
+              phase: "settled",
+              result: {
+                workers: [
+                  {
+                    solo: S,
+                    worker: W,
+                    state: "running",
+                    worker_epoch: 1,
+                    archived: false,
+                  },
+                ],
+                complete: true,
+              },
+            },
+          ]
+        : [],
+    );
     const { call, sign, client } = harness;
     for (let index = 0; index < 30; index++) {
       const stream = `other-${index}`;
@@ -400,22 +423,16 @@ describe("solo_worker_connections", () => {
         tags: [["d", stream], ["private"]],
       });
     }
-    const current = client.query;
-    let reading = 0;
-    let most = 0;
-    harness.client.query = async (filters) => {
-      const [filter] = filters as { kinds: number[] }[];
-      if (filter?.kinds.includes(39002)) return current(filters);
-      most = Math.max(most, ++reading);
-      await new Promise((resolve) => setTimeout(resolve));
-      reading--;
-      return current(filters);
+    const query = client.query;
+    let requests = 0;
+    client.query = async (filters) => {
+      if (++requests > 15) throw new Error("rate-limited: quota exceeded");
+      return query(filters);
     };
-    expect(await call("solo_worker_connections")).toMatchObject({
-      connections: [{ owner: H, stream: K }],
-      complete: true,
+    expect(await call("solo_worker_list")).toMatchObject({
+      phase: "settled",
+      result: { workers: [{ solo: S }] },
     });
-    expect(most).toBe(8);
   });
 
   it.each([
