@@ -1381,6 +1381,111 @@ it("keeps a quiet socket that answers its probes", async () => {
   expect(vi.getTimerCount()).toBe(0);
 });
 
+it.each(["silent", "stalled", "recovered", "progress", "cooldown"] as const)(
+  "watches a hung live retry without restarting the session (%s)",
+  async (scenario) => {
+    vi.useFakeTimers();
+    const admission = createLiveAdmission();
+    const h = setup([], admission);
+    const relay = keypair();
+    const wire = scriptedTransport(h.key.pubkey, relay.pubkey);
+    let hung = false;
+    const owner = createRelaySession({
+      ...wire.transport,
+      subscribe(callbacks) {
+        h.callbacks.receive.mockImplementation(callbacks.receive);
+        h.callbacks.state.mockImplementation((snapshot) => {
+          // Keep the simulated read pending across ordinary live ticks.
+          if (snapshot.status !== "connected") hung = false;
+          callbacks.state(
+            hung
+              ? {
+                  ...snapshot,
+                  routes: snapshot.routes.map((r) =>
+                    r.channelId === "a"
+                      ? { ...r, status: "pending" as const }
+                      : r,
+                  ),
+                }
+              : snapshot,
+          );
+        });
+        return h.owner;
+      },
+    });
+    try {
+      h.callbacks.receive([roster(relay, "a", [h.key.pubkey])]);
+      await establish(h.first);
+      const connected = h.callbacks.state.mock.lastCall?.[0];
+      assert.exists(connected);
+      const route = connected.routes.find((r) => r.channelId === "a");
+      assert.exists(route);
+      // A transient failure starts recovery, then its retry stays pending.
+      h.callbacks.state({
+        ...connected,
+        routes: [{ ...route, status: "error", error: "timeout" }],
+      });
+      hung = true;
+      h.callbacks.state(connected);
+      h.first.silent = scenario === "silent";
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(h.first.probes()).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.first.probes()).toHaveLength(1);
+      if (scenario === "recovered") {
+        hung = false;
+        h.callbacks.state(connected);
+      }
+      if (scenario === "progress") {
+        hung = false;
+        h.callbacks.state({
+          ...connected,
+          routes: [{ ...route, id: "other", status: "pending" }],
+        });
+        hung = true;
+        h.callbacks.state(connected);
+      }
+      if (scenario === "cooldown") admission.pause(90);
+      if (scenario === "silent") {
+        await vi.advanceTimersByTimeAsync(LIVE_CHECK_TIMEOUT_MS + 1000);
+      } else {
+        await vi.advanceTimersByTimeAsync(29_999);
+        expect(h.first.readyState).not.toBe(3);
+        await vi.advanceTimersByTimeAsync(1001);
+      }
+      if (
+        scenario === "recovered" ||
+        scenario === "progress" ||
+        scenario === "cooldown"
+      ) {
+        expect(h.sockets).toHaveLength(1);
+        expect(h.first.readyState).not.toBe(3);
+        return;
+      }
+      const next = h.sockets[1];
+      assert.exists(next);
+      await establish(next);
+      const request = next.requests().find((r) => scopeOf(r).includes("a"));
+      assert.exists(request);
+      const event = message(
+        keypair(),
+        "a",
+        "back online",
+        Math.floor(Date.now() / 1000),
+      );
+      await next.receive(["EVENT", request[1], event]);
+      expect(h.callbacks.receive).toHaveBeenLastCalledWith([event], {
+        phase: "live",
+        channelId: "a",
+      });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(h.sockets).toHaveLength(2);
+    } finally {
+      owner.dispose();
+    }
+  },
+);
+
 it("replaces a socket that looks open but does not answer a wake check", async () => {
   vi.useFakeTimers();
   const h = setup(["a"]);
