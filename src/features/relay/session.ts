@@ -168,7 +168,7 @@ import { foldMessages, messageAuthor } from "./fold";
 import { createThreadView, resumeAfter, type ThreadResume } from "./threads";
 import { ByteLru } from "./budget";
 import { createRelayProfiler } from "./profiling";
-import { liveRecoveryStatus } from "./live-recovery";
+import { liveRecoveryStatus, watchLiveRecovery } from "./live-recovery";
 import {
   createRecovery,
   loadState,
@@ -3164,6 +3164,9 @@ export function createRelaySession(
         ),
       ])
     : undefined;
+  const stopWatchdog = recovery
+    ? watchLiveRecovery(recovery, live, () => traffic)
+    : undefined;
   // A live stream that connects again proves the relay answers: retry the
   // other failed reads now instead of waiting out their delay.
   let liveWasConnected = liveView.status === "connected";
@@ -5100,6 +5103,7 @@ export function createRelaySession(
       closed = true;
       resumes.clear();
       stopLiveRecovery();
+      stopWatchdog?.();
       recovery?.dispose();
       repositories.clearHomes();
       typing.dispose();

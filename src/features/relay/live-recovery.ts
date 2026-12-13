@@ -1,5 +1,5 @@
-import type { RecoveryStatus } from "./recovery";
-import type { LiveSnapshot } from "./live";
+import type { RecoveryStatus, RelayRecovery } from "./recovery";
+import type { LiveSnapshot, LiveSubscription } from "./live";
 
 /** The parts of a session's live view that recovery classifies. */
 export type LiveRecoveryView = LiveSnapshot &
@@ -107,3 +107,72 @@ export const headReadPending = (
     .heads.some(
       (head) => head.channelId === channelId && head.state === "pending",
     );
+
+/** The recovery notice already waits 30s. Probe once when it appears, even
+ * if the last retry never finished. Only escalate if the live reads stay
+ * busy on that same connection for another 30s. Leaving busy (including a
+ * drop or a failed retry with its own backoff) retires the escalation. */
+export function watchLiveRecovery(
+  recovery: RelayRecovery,
+  live: {
+    snapshot(): LiveRecoveryView;
+    subscribe(listener: () => void): () => void;
+  },
+  traffic: () => LiveSubscription | undefined,
+) {
+  let shown = false;
+  let cancel: (() => void) | undefined;
+  const update = () => {
+    const next = recovery.snapshot().shown;
+    if (shown === next) return;
+    shown = next;
+    if (!shown) {
+      cancel?.();
+      return;
+    }
+    const stream = traffic();
+    if (!stream || live.snapshot().status !== "connected") return;
+    stream.check?.(true);
+    if (!stream.restartStalled || !shown) return;
+    // Overlapping reads can keep the aggregate busy while each one finishes.
+    // Only track work that was already pending when we probed.
+    const pending = (view: LiveRecoveryView) => [
+      ...(view.roster.state === "pending" ? ["roster"] : []),
+      ...(view.previews === "checking" ? ["previews"] : []),
+      ...view.heads
+        .filter((h) => h.state === "pending")
+        .map((h) => `head:${h.channelId}`),
+      ...view.routes
+        .filter((r) => r.status === "pending")
+        .map((r) => `route:${r.id}`),
+    ];
+    let waiting = pending(live.snapshot());
+    const stalled = () => {
+      const view = live.snapshot();
+      if (view.status !== "connected" || liveRecoveryStatus(view) !== "busy")
+        return false;
+      const current = new Set(pending(view));
+      waiting = waiting.filter((id) => current.has(id));
+      return waiting.length > 0;
+    };
+    if (!stalled()) return;
+    const stop = live.subscribe(() => {
+      if (!stalled()) cancel?.();
+    });
+    const timer = setTimeout(() => {
+      cancel?.();
+      if (shown && stalled() && stream === traffic()) stream.restartStalled?.();
+    }, 30_000);
+    cancel = () => {
+      clearTimeout(timer);
+      stop();
+      cancel = undefined;
+    };
+  };
+  const unsubscribe = recovery.subscribe(update);
+  update();
+  return () => {
+    unsubscribe();
+    cancel?.();
+  };
+}

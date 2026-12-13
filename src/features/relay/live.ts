@@ -414,6 +414,8 @@ export type LiveSubscription = {
    * probe it now and replace it if it does not answer in time. `network`: the
    * network changed, so an earlier answer no longer proves this socket. */
   check?(network?: boolean): void;
+  /** Drop only an admitted, stalled live socket through normal retry/backoff. */
+  restartStalled?(): void;
   dispose(): void;
 };
 /** Demand-scoped ephemeral authors, never a channel/history interest. */
@@ -2722,6 +2724,10 @@ export function subscribeRelayTraffic(
         pump();
         notify();
       } else connect();
+    },
+    restartStalled() {
+      if (closed || !authenticated || admission.delay()) return;
+      unresponsive?.("Live reads stalled during recovery");
     },
     check(network = false) {
       // A socket not yet admitted has its own deadline; a cooldown forbids requests.
